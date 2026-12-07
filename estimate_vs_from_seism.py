@@ -2,6 +2,7 @@
 """Calculate DAS spectra, pick fs1/fs2 and export the shear-wave velocity model."""
 
 import hashlib
+import argparse
 import json
 import os
 import re
@@ -13,8 +14,20 @@ import vs_functions as func
 
 
 # =========================== PARAMETERS ============================
+INPUT_FORMAT = "npy"                 # "npy" for LYBI/LYBO exports; "hdf5" for the original reader
+NPY_INPUT = "/media/lea/Expansion/Lea_Earthquakes"  # one .npy file or a directory
+NPY_PATTERN = "LYBI*.npy"            # LYBI: inner cable; use LYBO*.npy for outer cable
+NPY_BASE_DX_M = 4.08                 # assumed spacing BEFORE decimation; confirm against acquisition
+NPY_CHANNEL_START, NPY_CHANNEL_STOP, NPY_CHANNEL_STEP = 1250, 30000, 3
+NPY_CHANNEL_AXIS = None             # detect from channel count; 0=channels/time, 1=time/channels
+NPY_TIME_WINDOW_S = None            # None: full file; (start, end) in seconds from POSIX start
+NPY_DISTANCE_ORIGIN_M = 0.0          # distances along full cable; independent of 2025 HDF5 section
+# LYBI and LYBO need their own geometry CSV if BUILD_MODEL=True.
+# Leave None to use NaN water depths; fs1/fs2 and the existing resonance model still run.
+NPY_CABLE_CSV = None
+SPECTRA_ONLY = False                # True: calculate/export PSD and previews, without picking
 SAVE_DIR = "/home/lea/Desktop/code/resonance_model/resonance_model/picking_longcable"
-DAS_FOLDER = "/media/lea/Expansion/20250905/dphi"
+DAS_FOLDER = "/media/lea/Expansion/Lea_Earthquakes"#"/media/lea/Expansion/20250905/dphi"
 EVENT_ID = "0509"                    # day/event label; time bounds are added automatically
 """ T_START = [4, 54, 42] # 16
 T_END = [5, 4, 42]
@@ -43,8 +56,8 @@ WELCH_AVERAGE = "mean"
 
 NORMALIZE_BAND = (0.5, FMAX//2)
 PREVIEW_BAND = (0.5, FMAX//2)
-FS1_PICK_BAND = (0.5, 4.0)          # display bands; no model constraint is imposed
-FS2_PICK_BAND = (0.5, FMAX//2)
+FS1_PICK_BAND = (0.5, FMAX)          # display bands; no model constraint is imposed
+FS2_PICK_BAND = (0.5, FMAX)
 SPATIAL_SIGMA_CHANNELS = 3.0         # physical smoothing width depends on metadata spacing
 FREQ_SIGMA_HZ = 0.0                 # no frequency smoothing
 COLOR_PERCENTILES = (5, 95)
@@ -100,12 +113,20 @@ def analysis_identity(event_id=None, t_start=None, t_end=None):
                 time_start_label=start_text, time_end_label=end_text)
 
 
-def resolve_acquisition():
+def resolve_acquisition(npy_file=None):
     section_end_m = None if MAX_DISTANCE_KM is None else MAX_DISTANCE_KM * 1000.0
-    acquisition = func.resolve_das_acquisition(
-        T_START, T_END, DAS_FOLDER, CHAN_START, CHAN_END, FS_OUT, FMIN, FMAX,
-        distance_origin_m=CABLE_ORIGIN_M,
-        section_start_m=SECTION_START_M, section_end_m=section_end_m)
+    if npy_file is not None:
+        acquisition = func.resolve_npy_acquisition(
+            npy_file, NPY_BASE_DX_M, CHAN_START, CHAN_END, FS_OUT, FMIN, FMAX,
+            channel_start=NPY_CHANNEL_START, channel_stop=NPY_CHANNEL_STOP,
+            channel_step=NPY_CHANNEL_STEP, channel_axis=NPY_CHANNEL_AXIS,
+            time_window_s=NPY_TIME_WINDOW_S, distance_origin_m=NPY_DISTANCE_ORIGIN_M,
+            section_start_m=SECTION_START_M, section_end_m=section_end_m)
+    else:
+        acquisition = func.resolve_das_acquisition(
+            T_START, T_END, DAS_FOLDER, CHAN_START, CHAN_END, FS_OUT, FMIN, FMAX,
+            distance_origin_m=CABLE_ORIGIN_M,
+            section_start_m=SECTION_START_M, section_end_m=section_end_m)
     for name, requested, detected in (("FS_IN", FS_IN, acquisition["fs_in"]),
                                       ("DX", DX, acquisition["dx"])):
         if requested is not None and not np.isclose(requested, detected, rtol=1e-9):
@@ -126,6 +147,19 @@ def calculation_signature(acquisition=None):
                   noverlap_s=NOVERLAP_S, average=WELCH_AVERAGE,
                   distance_origin_m=acquisition["distance_origin_m"],
                   pick_coordinate="section_distance_km")
+    if acquisition.get("source_type") == "npy":
+        from npy_das_io import npy_analysis_identity
+        config.update(version=4, event_id=npy_analysis_identity(acquisition)["analysis_id"],
+                      path_folder=acquisition["folder"])
+        config.pop("t_start")
+        config.pop("t_end")
+        for key in ("source_type", "source_path", "source_shape", "source_size_bytes",
+                    "source_mtime_ns", "source_dtype", "channel_axis", "cable",
+                    "event_time_utc", "recording_start_utc", "recording_end_utc",
+                    "selected_start_utc", "selected_end_utc", "sample_start", "sample_stop",
+                    "original_channel_start", "original_channel_stop", "original_channel_step",
+                    "header_dx"):
+            config[key] = acquisition[key]
     # Include offsets and missing positions so cached spectra and picks stay aligned.
     if not np.allclose(acquisition["dist_m"], acquisition["chx"] * acquisition["dx"],
                        rtol=0, atol=1e-6):
@@ -165,14 +199,14 @@ def load_or_compute_psd(out_dir, signature, acquisition, analysis_id=None):
     return res
 
 
-def load_bathymetry(dist_m):
+def load_bathymetry(dist_m, cable_csv=None):
     # Bathymetry dependencies are required only when BUILD_MODEL=True.
     import xarray as xr
     from pyproj import Transformer
     import geo_functions as gf
     with xr.open_dataset(BATHY_PATH) as ds:
         cable_lat, cable_lon = gf.interpolate_cable_coordinates(
-            CABLE_CSV, dist_m, allow_outside=True)
+            CABLE_CSV if cable_csv is None else cable_csv, dist_m, allow_outside=True)
         outside = ~np.isfinite(cable_lat) | ~np.isfinite(cable_lon)
         if np.any(outside):
             print(f"Cable geometry does not cover {np.count_nonzero(outside)} selected channels; "
@@ -189,21 +223,27 @@ def load_bathymetry(dist_m):
     return water_depth
 
 
-def main():
-    identity = analysis_identity()
+def main(npy_file=None):
+    acquisition = resolve_acquisition(npy_file)
+    if npy_file is not None:
+        from npy_das_io import npy_analysis_identity
+        identity = npy_analysis_identity(acquisition)
+        event_label = Path(npy_file).stem
+    else:
+        identity = analysis_identity()
+        event_label = EVENT_ID
     analysis_id, title = identity["analysis_id"], identity["analysis_title"]
-    out = Path(SAVE_DIR)
+    out = Path(SAVE_DIR) / acquisition["cable"] if npy_file is not None else Path(SAVE_DIR)
     out.mkdir(parents=True, exist_ok=True)
-    acquisition = resolve_acquisition()
     dx = acquisition["dx"]
     config, signature = calculation_signature(acquisition)
     # Check existing picks BEFORE starting a potentially long calculation.
     picks_path = out / f"manual_resonance_picks_points_{analysis_id}.npz"
     legacy_picks = out / f"manual_resonance_picks_points_{EVENT_ID}.npz"
-    picks_source = picks_path if picks_path.exists() else legacy_picks
+    picks_source = (picks_path if npy_file is not None or picks_path.exists() else legacy_picks)
     picks = {name: np.array([], dtype=float)
              for name in ("x_fs1", "f_fs1", "x_fs2", "f_fs2")}
-    if REUSE_PICKS and picks_source.exists():
+    if not SPECTRA_ONLY and REUSE_PICKS and picks_source.exists():
         with np.load(picks_source, allow_pickle=False) as saved:
             if str(saved["signature"].item()) != signature:
                 if picks_source == picks_path:
@@ -216,7 +256,7 @@ def main():
                 if picks_source != picks_path:
                     atomic_npz(picks_path, signature=signature, **picks)
                     print(f"Copied compatible legacy picks to {picks_path}")
-    if not DO_MANUAL_PICKING and not any(len(picks[name]) for name in picks):
+    if not SPECTRA_ONLY and not DO_MANUAL_PICKING and not any(len(picks[name]) for name in picks):
         raise ValueError("No saved picks to export: enable DO_MANUAL_PICKING.")
     settings = dict(config, **identity, normalize_band=NORMALIZE_BAND,
                     preview_band=PREVIEW_BAND, fs1_band=FS1_PICK_BAND,
@@ -236,7 +276,8 @@ def main():
                     section_start_m=SECTION_START_M,
                     section_end_m=None if MAX_DISTANCE_KM is None else MAX_DISTANCE_KM * 1000.0,
                     selected_metadata_channel_start=int(acquisition["absolute_channels"][0]),
-                    selected_metadata_channel_end=int(acquisition["absolute_channels"][-1]))
+                    selected_metadata_channel_end=int(acquisition["absolute_channels"][-1]),
+                    spectra_only=SPECTRA_ONLY)
     (out / f"settings_{analysis_id}.json").write_text(
         json.dumps(settings, indent=2), encoding="utf-8")
     res = load_or_compute_psd(out, signature, acquisition, analysis_id)
@@ -260,6 +301,9 @@ def main():
         print("Close the comparison figure to continue.")
         plt.show()
     plt.close(preview)
+    if SPECTRA_ONLY:
+        print(f"Spectra and preview exported: {out}")
+        return
 
     def save_picks(mode, px, pf):
         picks[f"x_{mode}"] = np.asarray(px)
@@ -288,7 +332,11 @@ def main():
                            dist_m=dist_m, dist_km=dist_m / 1000, dx_m=dx,
                            fs1=fs1, fs2=fs2))
     df["valid_pair"] = np.isfinite(fs1) & np.isfinite(fs2) & (fs2 > fs1)
-    df["event_id"] = EVENT_ID
+    df["event_id"] = event_label
+    if npy_file is not None:
+        for name in ("cable", "source_path", "event_time_utc", "recording_start_utc",
+                     "selected_start_utc", "selected_end_utc"):
+            df[name] = acquisition[name]
     for name in ("analysis_id", "time_start_label", "time_end_label"):
         df[name] = identity[name]
     df.to_csv(out / f"resonance_frequencies_{analysis_id}.csv", index=False)
@@ -305,7 +353,12 @@ def main():
     plt.close(fig)
 
     if BUILD_MODEL:
-        water_depth = load_bathymetry(dist_m)
+        if npy_file is not None and NPY_CABLE_CSV is None:
+            print(f"No geometry CSV configured for {acquisition['cable']}; "
+                  "water_depth_m is left NaN (no outer-cable geometry substituted).")
+            water_depth = np.full(len(dist_m), np.nan)
+        else:
+            water_depth = load_bathymetry(dist_m, NPY_CABLE_CSV if npy_file is not None else None)
         rows = []
         for i, (f1, f2) in enumerate(zip(fs1, fs2)):
             model = func.compute_resonance_model(f1, f2, H=None, cs_avg=CS_AVG)
@@ -316,7 +369,10 @@ def main():
         columns = ["dist_m", "dist_km", "water_depth_m", "distance_origin_m", "fs1", "fs2", "nu",
                    "cs0", "H", "cs_avg_model", "cs_avg_assumed"]
         df_model = pd.DataFrame(rows, columns=columns)
-        df_model["event_id"] = EVENT_ID
+        df_model["event_id"] = event_label
+        if npy_file is not None:
+            for name in ("cable", "source_path", "event_time_utc", "recording_start_utc"):
+                df_model[name] = acquisition[name]
         for name in ("analysis_id", "time_start_label", "time_end_label"):
             df_model[name] = identity[name]
         base = out / f"resonance_picks_model_case1_{analysis_id}"
@@ -329,7 +385,8 @@ def main():
                 dist_m, aligned["cs0"], aligned["nu"], aligned["H"], dx=dx,
                 title=f"{title} | Vs model",
                 depth_max_m=MODEL_DEPTH_MAX_M, depth_samples=MODEL_DEPTH_SAMPLES,
-                water_depth_m=water_depth, reverse_distance=MODEL_REVERSE_DISTANCE,
+                water_depth_m=water_depth if np.any(np.isfinite(water_depth)) else None,
+                reverse_distance=MODEL_REVERSE_DISTANCE,
                 vs_limits=MODEL_VS_LIMITS)
             if figures is not None:
                 for figure, suffix in zip(figures, ("vs_model", "vs_model_parameters")):
@@ -341,8 +398,59 @@ def main():
     print(f"Done. Output directory: {out}")
 
 
+def run():
+    """Single-file or sequential multi-event execution; HDF5 remains available."""
+    global SAVE_DIR, NPY_BASE_DX_M, NPY_CHANNEL_AXIS, NPY_TIME_WINDOW_S
+    global SPECTRA_ONLY, SHOW_PREVIEW, BUILD_MODEL, NPY_DISTANCE_ORIGIN_M, NPY_CABLE_CSV
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--input', help='One LYBI/LYBO .npy file or a directory of event files.')
+    parser.add_argument('--pattern', default=NPY_PATTERN, help='Directory pattern (default: LYBI*.npy).')
+    parser.add_argument('--format', choices=('npy', 'hdf5'), default=INPUT_FORMAT)
+    parser.add_argument('--output-dir', default=SAVE_DIR)
+    parser.add_argument('--base-dx-m', type=float, default=NPY_BASE_DX_M,
+                        help='Original channel spacing BEFORE the spatial step of 3.')
+    parser.add_argument('--channel-axis', type=int, choices=(0, 1), default=NPY_CHANNEL_AXIS)
+    parser.add_argument('--time-window-s', nargs=2, type=float, default=NPY_TIME_WINDOW_S,
+                        metavar=('START', 'END'), help='Offsets from recording start, NOT earthquake time.')
+    parser.add_argument('--cable-origin-m', type=float, default=NPY_DISTANCE_ORIGIN_M)
+    parser.add_argument('--cable-csv', default=NPY_CABLE_CSV,
+                        help='Geometry of this cable for bathymetry; pass only one cable per run.')
+    parser.add_argument('--spectra-only', action='store_true', default=SPECTRA_ONLY)
+    parser.add_argument('--no-preview', action='store_true')
+    parser.add_argument('--no-model', action='store_true')
+    args = parser.parse_args()
+    SAVE_DIR, NPY_BASE_DX_M = args.output_dir, args.base_dx_m
+    NPY_CHANNEL_AXIS, NPY_TIME_WINDOW_S = args.channel_axis, args.time_window_s
+    NPY_DISTANCE_ORIGIN_M, NPY_CABLE_CSV = args.cable_origin_m, args.cable_csv
+    SPECTRA_ONLY = args.spectra_only
+    if args.no_preview:
+        SHOW_PREVIEW = False
+    if args.no_model:
+        BUILD_MODEL = False
+    if args.format == 'hdf5':
+        if args.input:
+            parser.error('--input selects NPY files; configure DAS_FOLDER/T_START/T_END for HDF5.')
+        return main()
+    source = Path(args.input or NPY_INPUT).expanduser()
+    if source.is_file():
+        files = [source]
+    elif source.is_dir():
+        files = sorted(source.glob(args.pattern))
+    else:
+        parser.error(f'Input does not exist: {source}')
+    if not files:
+        parser.error(f'No NPY files match {args.pattern!r} in {source}')
+    from npy_das_io import npy_filename_metadata
+    cables = {npy_filename_metadata(path)['cable'] for path in files}
+    if args.cable_csv and len(cables) > 1:
+        parser.error('A geometry CSV cannot serve both LYBI and LYBO; run each cable separately.')
+    for index, path in enumerate(files, 1):
+        print(f'\n[{index}/{len(files)}] {path.name}', flush=True)
+        main(path)
+
+
 if __name__ == "__main__":
     try:
-        main()
+        run()
     except func.PickingInterrupted as exc:
         print(exc)

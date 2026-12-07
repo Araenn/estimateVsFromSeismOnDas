@@ -151,6 +151,54 @@ def resolve_das_acquisition(t_start, t_end, path_folder, chan_start_idx=None,
     return result
 
 
+def resolve_npy_acquisition(path, base_dx_m, chan_start_idx=None, chan_end_idx=None,
+                            fs_out=40, fmin=0.3, fmax=19, *,
+                            channel_start=1250, channel_stop=30000, channel_step=3,
+                            channel_axis=None, time_window_s=None,
+                            distance_origin_m=0.0, section_start_m=None, section_end_m=None):
+    """Adapt a pre-exported earthquake matrix to the existing PSD/picking pipeline."""
+    from datetime import datetime, timedelta
+    from npy_das_io import read_npy_metadata, sample_window
+
+    meta = read_npy_metadata(path, base_dx_m, channel_start, channel_stop,
+                             channel_step, channel_axis)
+    selected = select_das_section(meta, chan_start_idx, chan_end_idx,
+                                   distance_origin_m, section_start_m, section_end_m)
+    if not np.isfinite(fs_out) or fs_out <= 0 or not np.isfinite(fmax) or fmax <= 0:
+        raise ValueError("Processing sampling rate and maximum frequency must be positive and finite.")
+    rate = min(float(fs_out), meta['fs_in'])
+    maximum = min(float(fmax), 0.95 * rate / 2)
+    if not 0 < fmin < maximum:
+        raise ValueError("The recording sampling rate is too low for the requested frequency band.")
+    first, stop = sample_window(meta, time_window_s)
+    start = datetime.fromisoformat(meta['recording_start_utc'])
+    result = dict(
+        source_type='npy', source_path=meta['path'], source_shape=meta['shape'],
+        source_size_bytes=meta['source_size_bytes'], source_mtime_ns=meta['source_mtime_ns'],
+        source_dtype=meta['dtype'], channel_axis=meta['channel_axis'],
+        folder=str(Path(meta['path']).parent), file_ids=[],
+        cable=meta['cable'], event_time_utc=meta['event_time_utc'],
+        recording_start_utc=meta['recording_start_utc'], recording_end_utc=meta['recording_end_utc'],
+        selected_start_utc=(start + timedelta(seconds=first / meta['fs_in'])).isoformat(),
+        selected_end_utc=(start + timedelta(seconds=stop / meta['fs_in'])).isoformat(),
+        sample_start=first, sample_stop=stop, n_samples=meta['n_samples'],
+        original_channel_start=meta['original_channel_start'],
+        original_channel_stop=meta['original_channel_stop'],
+        original_channel_step=meta['original_channel_step'],
+        fs_in=meta['fs_in'], fs_out=rate, fmin=float(fmin), fmax=maximum,
+        dx=meta['dx'], header_dx=meta['header_dx'], n_channels=meta['n_channels'], **selected)
+    print(f"NPY: {Path(meta['path']).name}; cable {meta['cable']}; shape {meta['shape']}; "
+          f"channel axis {meta['channel_axis']}; {meta['fs_in']:g} Hz.")
+    print(f"Earthquake UTC: {meta['event_time_utc']}; recording starts: {meta['recording_start_utc']}; "
+          f"selected duration: {(stop - first) / meta['fs_in']:.3f} s.")
+    print(f"Original channel spacing: {meta['header_dx']:g} m; recorded spacing: {meta['dx']:g} m "
+          f"(step {meta['original_channel_step']}); selected original channels "
+          f"{result['absolute_channels'][0]}–{result['absolute_channels'][-1]}.")
+    print(f"Section distances: {result['dist_m'][0] / 1000:.6f}–"
+          f"{result['dist_m'][-1] / 1000:.6f} km; origin {distance_origin_m:g} m.")
+    return result
+
+
 def clip_frequency_band(band, frequencies):
     """Limit a display or picking band to the frequencies actually available."""
     low, high = max(float(band[0]), frequencies[0]), min(float(band[1]), frequencies[-1])
@@ -168,12 +216,14 @@ def das_fx_spectrum_chunked(t_start, t_end, chan_start_idx, chan_end_idx,
     File selection is delegated to sensor_io_func.
     No common-mode removal or time-domain signal stacking is applied.
     """
-    from simpleDASreader4 import load_multiple_DAS_files
-
     if int(chunk_channels) != chunk_channels or chunk_channels < 1:
         raise ValueError("Channel chunk size must be a positive integer.")
     acquisition = acquisition or resolve_das_acquisition(
         t_start, t_end, path_folder, chan_start_idx, chan_end_idx, fs_out, fmin, fmax)
+    if acquisition.get('source_type') == 'npy':
+        from npy_das_io import load_npy_chunk
+    else:
+        from simpleDASreader4 import load_multiple_DAS_files
     if fs_in is not None and not np.isclose(fs_in, acquisition["fs_in"], rtol=1e-9):
         raise ValueError("FS_IN disagrees with the sampling rate recorded in the DAS metadata.")
     folder, idfiles = acquisition["folder"], acquisition["file_ids"]
@@ -185,7 +235,10 @@ def das_fx_spectrum_chunked(t_start, t_end, chan_start_idx, chan_end_idx,
     for ch0 in range(chan_start_idx, chan_end_idx + 1, chunk_channels):
         chx = np.arange(ch0, min(ch0 + chunk_channels, chan_end_idx + 1))
         print(f"Loading channels {chx[0]}–{chx[-1]}", flush=True)
-        data, meta = load_multiple_DAS_files(folder, idfiles, chIndex=chx)
+        if acquisition.get('source_type') == 'npy':
+            data = load_npy_chunk(acquisition, chx)
+        else:
+            data, meta = load_multiple_DAS_files(folder, idfiles, chIndex=chx)
         filtered = preprocess_das_matrix(data, chx, fs_in, fs_out, fmin, fmax)
         f, psd, nperseg, noverlap = spectra_from_matrix(
             filtered, fs_out, fmin, fmax, nperseg_s, noverlap_s, average)

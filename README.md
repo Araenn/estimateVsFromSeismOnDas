@@ -1,76 +1,179 @@
-# DAS Resonance Picking and Vs Modelling
+# Earthquake resonance analysis from LYBI / LYBO NPY exports
 
-Compute OptoDAS frequency–distance spectra, manually pick `fs1`/`fs2`, estimate a shear-wave velocity model, and merge multiple events. Based on Taweesintananon et al (Taweesintananon, Kittinat, Rørstadbotnen, Robin André, Landrø, Martin, Johansen, Ståle Emil, Arntsen, Børge, Forwick, Matthias, Hanssen, Alfred (2024) Near-surface characterization using shear-wave resonances: A case study from offshore Svalbard, Norway. GEOPHYSICS, 89 (4). doi:10.1190/geo2023-0530.1)
+This package adapts the supplied resonance-picking code to numeric two-dimensional
+`.npy` files, while retaining the original HDF5 input option. Plot labels, settings
+and exported tables are in English.
 
-Earthquakes times are picked based on the https://www.jordskjelv.no/ database.
+## Run one earthquake
 
-## Setup
-
-Keep the scripts together, using the filenames below.
-
-| File | Purpose |
-| --- | --- |
-| `estimate_vs_from_seism.py` | Process and pick one event. |
-| `merge_resonance_events.py` | Merge events and plot median results. |
-| `vs_functions.py` | Processing, picking and model functions. |
-| `simpleDASreader4.py`, `sensor_io_func.py`, `geo_functions.py` | Reading, file selection and cable geometry. |
-
-Install the Python dependencies:
+Extract the archive, open a terminal in its `seismic_npy_support` directory and run:
 
 ```bash
-python -m pip install numpy scipy pandas matplotlib xarray pyproj netCDF4 h5py PySide6
+python estimate_vs_from_seism.py \
+  --input "/path/to/LYBI_20220819T091909_1660900455_40Hz.npy" \
+  --output-dir "/path/to/results_2022"
 ```
 
-Also provide **ASN's `h5pydict` module** on Python's import path.
+The preview opens first. Close it to start the existing interactive fs1/fs2 picking.
+Clicks are saved while picking. Re-running the same analysis reloads compatible
+spectra and picks. Results are saved under `results_2022/LYBI/` or
+`results_2022/LYBO/`, with a distinct ID for each file and selected sample window.
 
-Picking requires a graphical display and an interactive Matplotlib backend (QtAgg or TkAgg).
+Instead of command-line arguments, edit `NPY_INPUT` and `SAVE_DIR` at the top of
+`estimate_vs_from_seism.py`, then run `python estimate_vs_from_seism.py`.
+`INPUT_FORMAT = "npy"` is the new default.
 
-## Process an event
-
-Edit the parameter block in `estimate_vs_from_seism.py`:
-
-| Parameters | Set to |
-| --- | --- |
-| `DAS_FOLDER`, `SAVE_DIR` | Input recording directory and output directory. |
-| `EVENT_ID`, `T_START`, `T_END` | Event label and same-day `[hour, minute, second]` window. The last active assignment applies. |
-| `CHAN_START`, `CHAN_END`, `DX` | Channel indices (both bounds included) and spacing in metres. |
-| `FS_IN`, `FS_OUT` | Recording and processing sampling rates in Hz. |
-| `BATHY_PATH`, `CABLE_CSV` | Bathymetry and cable geometry for the Vs model. |
-
-Inputs: `HHMMSS.hdf5` DAS files; NetCDF bathymetry with `z(x,y)` in EPSG:3996 and negative seabed elevations; a cable CSV with a header and semicolon-separated latitude/longitude columns in EPSG:4326.
+## Process multiple files
 
 ```bash
-python estimate_vs_from_seism.py
+python estimate_vs_from_seism.py \
+  --input "/media/lea/Expansion/Lea_Earthquakes" \
+  --pattern "LYBI*.npy" \
+  --output-dir "/path/to/results_2022"
 ```
 
-Close the preview, then pick `fs1` followed by `fs2` in successive channel segments:
+Files are processed in filename order, with picking for each file before the next.
+Use `--pattern "LYBO*.npy"` for the outer cable. A supplied `--cable-csv` must only
+be used for its own cable; a mixed LYBI/LYBO batch with one geometry is rejected.
 
-| Action | Control |
-| --- | --- |
-| Add a pick | Left click |
-| Inspect the local spectrum | Shift + left click |
-| Remove the nearest visible pick | Right click |
-| Advance to the next segment | Enter |
-| Interrupt picking | Close the picking window |
-
-Clicks are saved immediately. Use the contrast slider and raw/smoothed view selector. Smoothing affects display only. Picks are interpolated without extrapolation or bridging gaps beyond `MAX_INTERP_GAP_CHANNELS`.
-
-`REUSE_CACHE=True` reuses compatible spectra; `REUSE_PICKS=True` reloads compatible picks. `DO_MANUAL_PICKING=False` exports saved picks without editing. For a different calculation, use a new event label/output directory or set `REUSE_PICKS=False`.
-
-## Model and merge
-
-`BUILD_MODEL=True` estimates thickness `H` and `Vs(z) = cs0 * max(z, 0.1)**nu`, using the assumed mean velocity `CS_AVG`. Depth is in metres below the seabed; `cs0` is Vs at **1 m**, not the whole-layer velocity range. Invalid resonance pairs are excluded.
-
-`PLOT_MODEL` exports model figures; `SHOW_MODEL` displays them. `MODEL_REVERSE_DISTANCE=True` places higher cable distances on the left. `MODEL_VS_LIMITS` controls the color scale.
-
-Process each event with the same output directory and channel spacing. Set `EVENT_IDS` in `merge_resonance_events.py`, then run:
+To calculate all PSD caches and preview PNGs before manual picking:
 
 ```bash
-python merge_resonance_events.py
+python estimate_vs_from_seism.py \
+  --input "/media/lea/Expansion/Lea_Earthquakes" \
+  --pattern "LYBI*.npy" \
+  --output-dir "/path/to/results_2022" \
+  --spectra-only --no-preview
 ```
 
-The merge uses the main script's output directory and plotting settings, preserves missing values over the common channel range, and plots median `cs0`, `nu` and `H`. Frequency shading is standard deviation across events.
+Then rerun without `--spectra-only` to pick using those caches.
 
-## Outputs
+## Time interpretation
 
-`SAVE_DIR` contains PSD/click caches (`.npz`), settings (`.json`), frequency/model tables (`.csv`/`.pkl`) and figures (`.png`). Merged outputs use `resonance_merged_events_median` and `merged_*` filenames. The supplied `.gitignore` excludes data and generated outputs.
+For `LYBI_20220819T091909_1660900455_40Hz.npy`:
+
+- Cable: LYBI (inner cable; LYBO is the outer cable).
+- Earthquake label: 2022-08-19 09:19:09 UTC.
+- Recording start: POSIX 1660900455 = 2022-08-19 09:14:15 UTC.
+- Sampling rate: 40 Hz, read from the filename.
+- Recording duration: sample count divided by the sampling rate, read from the
+  actual matrix rather than forced to 10 minutes.
+
+The complete recording is analysed by default. The HDF5 `T_START` / `T_END`
+parameters are ignored for NPY input. To select a shorter interval, use offsets
+from the **recording start**, for example:
+
+```bash
+python estimate_vs_from_seism.py \
+  --input "/path/to/LYBI_20220819T091909_1660900455_40Hz.npy" \
+  --time-window-s 240 420 --output-dir "/path/to/results_2022"
+```
+
+This selects [09:18:15, 09:21:15) UTC for that filename, if the file covers it.
+Out-of-range windows are rejected. Fractional-second offsets are supported.
+
+## Channel geometry: check the spacing assumption
+
+The supplied README states:
+
+```python
+channels = np.arange(1250, 30000, 3)
+```
+
+This is 9584 stored channels, ending at original channel 29999. The code maps
+matrix indices back to these original channel numbers; it does not decimate again.
+
+Following the user's provisional value, the default is:
+
+```python
+NPY_BASE_DX_M = 4.08  # metres per original channel, BEFORE the factor of 3
+```
+
+Consequently, adjacent stored channels are **12.24 m** apart and absolute cable
+positions run from **5100.00 m to 122395.92 m** for the complete documented grid.
+This is an assumption, not metadata recovered from the NPY array. Confirm it
+against the original acquisition before interpreting distances or attaching a
+geometry CSV. If 4.08 m is instead the spacing **after** the factor of 3, set
+`NPY_BASE_DX_M = 1.36`, or pass `--base-dx-m 1.36`.
+
+Other explicit parameters at the top of the main script are:
+
+- `NPY_CHANNEL_START`, `NPY_CHANNEL_STOP`, `NPY_CHANNEL_STEP`: the original exported
+  channel grid. Change these if another export uses a different selection.
+- `NPY_CHANNEL_AXIS = None`: identify the channel axis by the expected count.
+  Both `[channels, samples]` and `[samples, channels]` work. Square ambiguous
+  arrays require `--channel-axis 0` or `--channel-axis 1`.
+- `NPY_DISTANCE_ORIGIN_M = 0.0`: output distances along the full cable. Use
+  `--cable-origin-m VALUE` to subtract a fixed physical section origin.
+- `SECTION_START_M`, `MAX_DISTANCE_KM`: optional physical section selection,
+  relative to the selected origin.
+- `CHAN_START`, `CHAN_END`: optional inclusive **stored-matrix index** limits,
+  distinct from original channel numbers.
+
+The original HDF5 `CABLE_ORIGIN_M` is not automatically applied to the 2022 files.
+The program prints the detected shape, axis, rate, UTC times, channel mapping and
+distance range before computing spectra. Geometry changes invalidate old caches
+and incompatible picks must be repicked (`REUSE_PICKS=False`) or kept in a separate
+output directory.
+
+## Signal processing and model
+
+NPY arrays are memory-mapped with `allow_pickle=False`, then copied in channel
+blocks (`CHUNK_CHANNELS`). Object arrays, complex arrays, incompatible shapes and
+non-finite signal samples fail with an explicit error. The entire matrix is not
+copied into RAM.
+
+NPY values are used as supplied: no unwrapping, time integration, sensitivity
+conversion, common-mode removal or extra spatial decimation is added. Their
+physical units cannot be recovered from the NPY filename. The existing resampling,
+fourth-order Butterworth bandpass, Welch PSD, normalization for display, optional
+spatial smoothing, manual fs1/fs2 picking and resonance model are retained.
+At 40 Hz, the default processing band is 0.3–19 Hz. Input rates below `FS_OUT`
+are not upsampled; the band is capped below the available Nyquist frequency.
+
+`BUILD_MODEL=True` retains the existing assumed mean shear-wave speed `CS_AVG`.
+The old outer-cable geometry is not applied to LYBI. By default `NPY_CABLE_CSV=None`:
+water depths are exported as NaN and the Vs section is plotted as depth below the
+seabed. To add bathymetry, configure the correct geometry and `BATHY_PATH`, or pass
+`--cable-csv "/path/to/inner_cable_positions.csv"` for a LYBI-only run. The geometry
+must use the same physical distance origin and channel spacing as the analysis.
+Use `--no-model` for frequency picking without model building.
+
+## Merge completed earthquake analyses
+
+```bash
+python merge_resonance_events.py --folder "/path/to/results_2022/LYBI"
+```
+
+Merge each cable separately. The merger supports the new event IDs and checks
+that explicit cable labels and distance origins are compatible. It retains the
+existing common-grid alignment, median and standard-deviation exports.
+
+## Original HDF5 recordings
+
+Set `DAS_FOLDER`, `EVENT_ID`, `T_START`, `T_END`, the original geometry settings
+and `SAVE_DIR`, then run:
+
+```bash
+python estimate_vs_from_seism.py --format hdf5
+```
+
+NPY time and geometry parameters do not affect that input path.
+
+## Dependencies and validation
+
+Core dependencies: Python 3, NumPy, SciPy, pandas and Matplotlib. Interactive
+picking needs a working Matplotlib GUI backend in the user's environment.
+HDF5 input also needs h5py; bathymetry loading needs xarray, pyproj and an
+appropriate NetCDF backend.
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Ten synthetic tests check filename times, original-channel mapping, effective
+spacing, axis detection, exact sample-window selection, PSD agreement with a
+direct SciPy reference, invalid inputs, cache/pick reuse, batch spectra export,
+model/table/figure exports, cable isolation, merging and the retained HDF5 reader
+path. No actual 2022 NPY file was attached, so real-file shape, signal units and
+physical spacing have not been independently verified.

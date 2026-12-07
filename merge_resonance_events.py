@@ -10,6 +10,7 @@ deviation band, including H, against kilometres decreasing from left to right.
 
 from pathlib import Path
 import json
+import argparse
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -113,6 +114,9 @@ def merge_events(folder, event_ids=None, dx=None):
         loaded.append((event_id, df, settings))
     if not loaded:
         raise FileNotFoundError("No frequency CSVs found in SAVE_DIR.")
+    cable_names = {str(settings['cable']) for _, _, settings in loaded if settings.get('cable')}
+    if len(cable_names) > 1:
+        raise ValueError("LYBI and LYBO are different cables; merge their results in separate folders.")
     if not np.allclose(distance_origins, distance_origins[0], rtol=0, atol=1e-6):
         raise ValueError("The events use different cable distance origins. "
                          "Export them with the same CABLE_ORIGIN_M before merging.")
@@ -221,8 +225,8 @@ def plot_merged_quantity(ax, all_events, merged, quantity, dx, ylabel):
     ax.legend(fontsize=8)
 
 
-def main():
-    folder = Path(SAVE_DIR)
+def main(folder=None):
+    folder = Path(SAVE_DIR if folder is None else folder)
     all_events, merged = merge_events(folder, EVENT_IDS)
     plot_dx = merged.attrs["dx"]
     all_events.to_csv(folder / "resonance_all_events_interpolated.csv", index=False)
@@ -243,11 +247,12 @@ def main():
     if PLOT_MODEL:
         # Match the original merged plot: evaluate Vs from the median parameters.
         parameters = [merged[f"{name}_median"].to_numpy() for name in ("cs0", "nu", "H")]
+        water_depth = merged['water_depth_m'].to_numpy()
         figures = func.plot_resonance_model(
             merged["dist_m"].to_numpy(), *parameters, dx=plot_dx,
             title="Merged events | Vs model from median parameters",
             depth_max_m=MODEL_DEPTH_MAX_M, depth_samples=MODEL_DEPTH_SAMPLES,
-            water_depth_m=merged["water_depth_m"].to_numpy(),
+            water_depth_m=water_depth if np.any(np.isfinite(water_depth)) else None,
             reverse_distance=MODEL_REVERSE_DISTANCE, vs_limits=MODEL_VS_LIMITS)
         if figures is not None:
             # Restore event curves and spread on the parameter comparison too.
@@ -269,4 +274,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--folder', default=SAVE_DIR,
+                        help='Folder of picking exports; for NPY choose the LYBI or LYBO subfolder.')
+    main(parser.parse_args().folder)
