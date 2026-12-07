@@ -16,10 +16,20 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from estimate_vs_from_seism import (SAVE_DIR, PLOT_MODEL, SHOW_MODEL,
                                    MODEL_DEPTH_MAX_M, MODEL_DEPTH_SAMPLES,
-                                   MODEL_REVERSE_DISTANCE, MODEL_VS_LIMITS, analysis_identity)
+                                   MODEL_REVERSE_DISTANCE, MODEL_VS_LIMITS, analysis_identity,
+                                   BATHY_PATH, load_bathymetry)
 import vs_functions as func
 
 EVENT_IDS = None  # all analyses; a list can select day labels or complete timed analysis IDs
+
+# Optional bathymetry at the MERGE stage: use the geometry of the cable being merged.
+# No need to re-export the individual events or to load the original NPY files.
+MERGE_CABLE_CSV = None        # e.g. "/path/to/inner_cable_positions.csv" for LYBI
+MERGE_BATHY_PATH = BATHY_PATH  # NetCDF, z(x,y) in EPSG:3996, elevation in metres
+# DAS metadata distance at the first point of the geometry CSV, in metres.
+# None: assume the CSV starts at the same origin as the merged dist_m coordinate.
+# For a full cable CSV starting at DAS distance zero, set 0.0 explicitly.
+MERGE_GEOMETRY_ZERO_M = None
 
 
 def discover_analyses(folder, event_ids=None):
@@ -225,9 +235,75 @@ def plot_merged_quantity(ax, all_events, merged, quantity, dx, ylabel):
     ax.legend(fontsize=8)
 
 
-def main(folder=None):
+def attach_bathymetry(all_events, merged, cable_csv=None, bathy_path=None,
+                      geometry_zero_m=None):
+    """Sample independent cable geometry on the merged grid, without changing Vs/H.
+
+    CSV distances are measured from its first point. If a separate geometry
+    is supplied, use it exclusively, including its missing values. If not,
+    retain any water depths already exported by the original picking script.
+    """
+    if cable_csv is not None:
+        cable_csv = Path(cable_csv).expanduser().resolve()
+        bathy_path = Path(BATHY_PATH if bathy_path is None else bathy_path).expanduser().resolve()
+        for path in (cable_csv, bathy_path):
+            if not path.is_file():
+                raise FileNotFoundError(f"Bathymetry input not found: {path}")
+        cable_origin = float(merged.attrs["cable_origin_m"])
+        geometry_zero = cable_origin if geometry_zero_m is None else float(geometry_zero_m)
+        if not np.isfinite(geometry_zero):
+            raise ValueError("The geometry zero must be finite (metres).")
+        # dist_m is relative to the analysis origin, not to the first recorded channel.
+        metadata_dist = merged["dist_m"].to_numpy(dtype=float) + cable_origin
+        geometry_dist = metadata_dist - geometry_zero
+        inside = geometry_dist >= -1e-6
+        water = np.full(len(merged), np.nan)
+        if inside.any():
+            water[inside] = load_bathymetry(np.maximum(geometry_dist[inside], 0.0),
+                                            cable_csv=cable_csv, bathy_path=bathy_path)
+        # The model is submarine: positive bathymetric depths, or zero at sea level.
+        water[~np.isfinite(water) | (water < 0)] = np.nan
+        merged["water_depth_m"] = water
+        merged["geometry_dist_m"] = geometry_dist
+        merged.attrs.update(bathy_path=str(bathy_path), cable_csv=str(cable_csv),
+                            geometry_zero_m=geometry_zero)
+        # Same geometry for every earthquake, even where individual picks are absent.
+        depth_by_channel = merged.set_index("channel")["water_depth_m"]
+        all_events["water_depth_m"] = all_events["channel"].map(depth_by_channel)
+        print(f"[BATHY] {cable_csv} | {bathy_path}")
+        print(f"[BATHY] CSV zero at DAS metadata distance {geometry_zero:g} m; "
+              f"sampling {geometry_dist.min()/1000:.3f}–{geometry_dist.max()/1000:.3f} km from CSV start.")
+    elif geometry_zero_m is not None:
+        raise ValueError("--geometry-zero-m requires --cable-csv.")
+
+    water = merged["water_depth_m"].to_numpy(dtype=float)
+    H = merged["H_median"].to_numpy(dtype=float)
+    valid_model = (np.isfinite(H) & (H > 0)
+                   & np.isfinite(merged["cs0_median"]) & (merged["cs0_median"] > 0)
+                   & np.isfinite(merged["nu_median"]) & merged["nu_median"].between(0, 1))
+    finite = np.isfinite(water)
+    located = valid_model & finite
+    merged["seabed_elevation_m"] = -water
+    merged["layer_base_elevation_m"] = np.where(located, -water - H, np.nan)
+    print(f"[BATHY] {finite.sum()}/{len(merged)} grid positions have bathymetry; "
+          f"{located.sum()}/{valid_model.sum()} valid Vs columns can be located.")
+    if finite.any():
+        print(f"[BATHY] Water depth range: {water[finite].min():.2f}–{water[finite].max():.2f} m.")
+    if cable_csv is not None and not finite.any():
+        raise ValueError("No valid submarine bathymetry sampled. Check the cable CSV, its origin, "
+                         "and the extent/CRS of the NetCDF grid.")
+    if not located.any():
+        print("[BATHY] No overlap with valid Vs model; only the seabed-relative plot is possible.")
+    elif (valid_model & ~finite).any():
+        print("[BATHY] Partial coverage: missing locations remain blank in the absolute-elevation plot.")
+    return bool(located.any())
+
+
+def main(folder=None, cable_csv=MERGE_CABLE_CSV, bathy_path=MERGE_BATHY_PATH,
+         geometry_zero_m=MERGE_GEOMETRY_ZERO_M):
     folder = Path(SAVE_DIR if folder is None else folder)
     all_events, merged = merge_events(folder, EVENT_IDS)
+    has_located_model = attach_bathymetry(all_events, merged, cable_csv, bathy_path, geometry_zero_m)
     plot_dx = merged.attrs["dx"]
     all_events.to_csv(folder / "resonance_all_events_interpolated.csv", index=False)
     merged.to_csv(folder / "resonance_merged_events_median.csv", index=False)
@@ -252,7 +328,7 @@ def main(folder=None):
             merged["dist_m"].to_numpy(), *parameters, dx=plot_dx,
             title="Merged events | Vs model from median parameters",
             depth_max_m=MODEL_DEPTH_MAX_M, depth_samples=MODEL_DEPTH_SAMPLES,
-            water_depth_m=water_depth if np.any(np.isfinite(water_depth)) else None,
+            water_depth_m=water_depth if has_located_model else None,
             reverse_distance=MODEL_REVERSE_DISTANCE, vs_limits=MODEL_VS_LIMITS)
         if figures is not None:
             # Restore event curves and spread on the parameter comparison too.
@@ -266,6 +342,19 @@ def main(folder=None):
             for figure, suffix in zip(figures, ("vs_model", "vs_model_parameters")):
                 figure.savefig(folder / f"merged_{suffix}.png", dpi=300)
             figures_to_show.extend(figures)
+            if has_located_model:
+                # Preserve the relative-depth representation as a separate figure,
+                # particularly useful wherever the map or NetCDF coverage is incomplete.
+                relative = func.plot_resonance_model(
+                    merged["dist_m"].to_numpy(), *parameters, dx=plot_dx,
+                    title="Merged events | Vs model from median parameters (relative depth)",
+                    depth_max_m=MODEL_DEPTH_MAX_M, depth_samples=MODEL_DEPTH_SAMPLES,
+                    water_depth_m=None, reverse_distance=MODEL_REVERSE_DISTANCE,
+                    vs_limits=MODEL_VS_LIMITS)
+                if relative is not None:
+                    relative[0].savefig(folder / "merged_vs_model_depth_below_seabed.png", dpi=300)
+                    figures_to_show.append(relative[0])
+                    plt.close(relative[1])
     if SHOW_MODEL:
         plt.show()
     for figure in figures_to_show:
@@ -277,4 +366,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--folder', default=SAVE_DIR,
                         help='Folder of picking exports; for NPY choose the LYBI or LYBO subfolder.')
-    main(parser.parse_args().folder)
+    parser.add_argument('--cable-csv', default=MERGE_CABLE_CSV,
+                        help='CSV of this cable only, ordered along increasing DAS distance (lat;lon).')
+    parser.add_argument('--bathy-path', default=MERGE_BATHY_PATH,
+                        help='NetCDF z(x,y), EPSG:3996; defaults to the existing BATHY_PATH.')
+    parser.add_argument('--geometry-zero-m', type=float, default=MERGE_GEOMETRY_ZERO_M,
+                        help='DAS metadata distance at the first CSV point (m). '
+                             'Default: the analysis origin; 0 for a full cable starting at DAS zero.')
+    args = parser.parse_args()
+    main(args.folder, args.cable_csv, args.bathy_path, args.geometry_zero_m)

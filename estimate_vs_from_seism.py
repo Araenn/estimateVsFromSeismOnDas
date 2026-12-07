@@ -199,12 +199,12 @@ def load_or_compute_psd(out_dir, signature, acquisition, analysis_id=None):
     return res
 
 
-def load_bathymetry(dist_m, cable_csv=None):
+def load_bathymetry(dist_m, cable_csv=None, bathy_path=None):
     # Bathymetry dependencies are required only when BUILD_MODEL=True.
     import xarray as xr
     from pyproj import Transformer
     import geo_functions as gf
-    with xr.open_dataset(BATHY_PATH) as ds:
+    with xr.open_dataset(BATHY_PATH if bathy_path is None else bathy_path) as ds:
         cable_lat, cable_lon = gf.interpolate_cable_coordinates(
             CABLE_CSV if cable_csv is None else cable_csv, dist_m, allow_outside=True)
         outside = ~np.isfinite(cable_lat) | ~np.isfinite(cable_lon)
